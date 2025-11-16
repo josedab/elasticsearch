@@ -2438,9 +2438,24 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
     }
 
-    public record RescoreVector(float oversample) implements ToXContentObject {
+    public record RescoreVector(
+        Float oversample,
+        String strategy,
+        Float minOversample,
+        Float maxOversample,
+        Float qualityThreshold
+    ) implements ToXContentObject {
         static final String NAME = "rescore_vector";
         static final String OVERSAMPLE = "oversample";
+        static final String STRATEGY = "strategy";
+        static final String MIN_OVERSAMPLE = "min_oversample";
+        static final String MAX_OVERSAMPLE = "max_oversample";
+        static final String QUALITY_THRESHOLD = "quality_threshold";
+
+        // For backward compatibility - fixed strategy constructor
+        public RescoreVector(float oversample) {
+            this(oversample, "fixed", null, null, null);
+        }
 
         static RescoreVector fromIndexOptions(Map<String, ?> indexOptionsMap, IndexVersion indexVersion) {
             Object rescoreVectorNode = indexOptionsMap.remove(NAME);
@@ -2448,28 +2463,79 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return null;
             }
             Map<String, Object> mappedNode = XContentMapValues.nodeMapValue(rescoreVectorNode, NAME);
-            Object oversampleNode = mappedNode.get(OVERSAMPLE);
-            if (oversampleNode == null) {
-                throw new IllegalArgumentException("Invalid rescore_vector value. Missing required field " + OVERSAMPLE);
+
+            // Check if strategy is specified
+            Object strategyNode = mappedNode.get(STRATEGY);
+            String strategyValue = strategyNode != null ? strategyNode.toString() : "fixed";
+
+            if ("fixed".equals(strategyValue)) {
+                // Fixed strategy - require oversample
+                Object oversampleNode = mappedNode.get(OVERSAMPLE);
+                if (oversampleNode == null) {
+                    throw new IllegalArgumentException("Invalid rescore_vector value. Missing required field " + OVERSAMPLE);
+                }
+                float oversampleValue = (float) XContentMapValues.nodeDoubleValue(oversampleNode);
+                if (oversampleValue == 0 && allowsZeroRescore(indexVersion) == false) {
+                    throw new IllegalArgumentException("oversample must be greater than 1");
+                }
+                if (oversampleValue < 1 && oversampleValue != 0) {
+                    throw new IllegalArgumentException("oversample must be greater than 1 or exactly 0");
+                } else if (oversampleValue > 10) {
+                    throw new IllegalArgumentException("oversample must be less than or equal to 10");
+                }
+                return new RescoreVector(oversampleValue, strategyValue, null, null, null);
+            } else if ("adaptive".equals(strategyValue)) {
+                // Adaptive strategy
+                Object minOversampleNode = mappedNode.get(MIN_OVERSAMPLE);
+                Object maxOversampleNode = mappedNode.get(MAX_OVERSAMPLE);
+                Object qualityThresholdNode = mappedNode.get(QUALITY_THRESHOLD);
+
+                float minOver = minOversampleNode != null ? (float) XContentMapValues.nodeDoubleValue(minOversampleNode) : 1.5f;
+                float maxOver = maxOversampleNode != null ? (float) XContentMapValues.nodeDoubleValue(maxOversampleNode) : 8.0f;
+                float qualThresh = qualityThresholdNode != null
+                    ? (float) XContentMapValues.nodeDoubleValue(qualityThresholdNode)
+                    : 0.95f;
+
+                if (minOver < 1) {
+                    throw new IllegalArgumentException("min_oversample must be >= 1");
+                }
+                if (maxOver < minOver) {
+                    throw new IllegalArgumentException("max_oversample must be >= min_oversample");
+                }
+                if (qualThresh <= 0.0f || qualThresh > 1.0f) {
+                    throw new IllegalArgumentException("quality_threshold must be between 0.0 and 1.0");
+                }
+
+                return new RescoreVector(null, strategyValue, minOver, maxOver, qualThresh);
+            } else {
+                throw new IllegalArgumentException("Invalid strategy: " + strategyValue + ". Must be 'fixed' or 'adaptive'");
             }
-            float oversampleValue = (float) XContentMapValues.nodeDoubleValue(oversampleNode);
-            if (oversampleValue == 0 && allowsZeroRescore(indexVersion) == false) {
-                throw new IllegalArgumentException("oversample must be greater than 1");
-            }
-            if (oversampleValue < 1 && oversampleValue != 0) {
-                throw new IllegalArgumentException("oversample must be greater than 1 or exactly 0");
-            } else if (oversampleValue > 10) {
-                throw new IllegalArgumentException("oversample must be less than or equal to 10");
-            }
-            return new RescoreVector(oversampleValue);
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject(NAME);
-            builder.field(OVERSAMPLE, oversample);
+            if (strategy != null) {
+                builder.field(STRATEGY, strategy);
+            }
+            if (oversample != null) {
+                builder.field(OVERSAMPLE, oversample);
+            }
+            if (minOversample != null) {
+                builder.field(MIN_OVERSAMPLE, minOversample);
+            }
+            if (maxOversample != null) {
+                builder.field(MAX_OVERSAMPLE, maxOversample);
+            }
+            if (qualityThreshold != null) {
+                builder.field(QUALITY_THRESHOLD, qualityThreshold);
+            }
             builder.endObject();
             return builder;
+        }
+
+        public boolean isAdaptive() {
+            return "adaptive".equals(strategy);
         }
     }
 
@@ -2657,7 +2723,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             Float similarityThreshold,
             BitSetProducer parentFilter,
             FilterHeuristic heuristic,
-            boolean hnswEarlyTermination
+            boolean hnswEarlyTermination,
+            org.elasticsearch.search.vectors.RescoreVectorBuilder rescoreVectorBuilder
         ) {
             if (indexType.hasVectors() == false) {
                 throw new IllegalArgumentException(
@@ -2690,7 +2757,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     similarityThreshold,
                     parentFilter,
                     knnSearchStrategy,
-                    hnswEarlyTermination
+                    hnswEarlyTermination,
+                    rescoreVectorBuilder
                 );
                 case BIT -> createKnnBitQuery(
                     queryVector.asByteVector(),
@@ -2707,6 +2775,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         private boolean needsRescore(Float rescoreOversample) {
             return rescoreOversample != null && rescoreOversample > 0 && isQuantized();
+        }
+
+        private boolean needsAdaptiveRescore(RescoreVector rescoreConfig) {
+            return rescoreConfig != null && rescoreConfig.isAdaptive() && isQuantized();
         }
 
         private boolean isQuantized() {
@@ -2825,7 +2897,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             Float similarityThreshold,
             BitSetProducer parentFilter,
             KnnSearchStrategy knnSearchStrategy,
-            boolean hnswEarlyTermination
+            boolean hnswEarlyTermination,
+            org.elasticsearch.search.vectors.RescoreVectorBuilder rescoreVectorBuilder
         ) {
             element.checkDimensions(dims, queryVector.length);
             element.checkVectorBounds(queryVector);
@@ -2845,15 +2918,54 @@ public class DenseVectorFieldMapper extends FieldMapper {
             // By default utilize the quantized oversample is configured
             // allow the user provided at query time overwrite
             Float oversample = queryOversample;
-            if (oversample == null
+            RescoreVector rescoreConfig = null;
+            boolean adaptiveRescore = false;
+            float minOversample = 1.5f;
+            float maxOversample = 8.0f;
+            float qualityThreshold = 0.95f;
+
+            // Check for query-time rescore configuration first
+            if (rescoreVectorBuilder != null) {
+                if (rescoreVectorBuilder.strategy() == org.elasticsearch.search.vectors.RescoreVectorBuilder.RescoreStrategy.ADAPTIVE) {
+                    adaptiveRescore = true;
+                    minOversample = rescoreVectorBuilder.minOversample() != null
+                        ? rescoreVectorBuilder.minOversample()
+                        : minOversample;
+                    maxOversample = rescoreVectorBuilder.maxOversample() != null
+                        ? rescoreVectorBuilder.maxOversample()
+                        : maxOversample;
+                    qualityThreshold = rescoreVectorBuilder.qualityThreshold() != null
+                        ? rescoreVectorBuilder.qualityThreshold()
+                        : qualityThreshold;
+                } else if (rescoreVectorBuilder.oversample() != null) {
+                    oversample = rescoreVectorBuilder.oversample();
+                }
+            }
+
+            // Fallback to index-time configuration if no query-time configuration
+            if (rescoreVectorBuilder == null
                 && indexOptions instanceof QuantizedIndexOptions quantizedIndexOptions
                 && quantizedIndexOptions.rescoreVector != null) {
-                oversample = quantizedIndexOptions.rescoreVector.oversample;
+                rescoreConfig = quantizedIndexOptions.rescoreVector;
+                if (rescoreConfig.isAdaptive()) {
+                    adaptiveRescore = true;
+                    minOversample = rescoreConfig.minOversample != null ? rescoreConfig.minOversample : minOversample;
+                    maxOversample = rescoreConfig.maxOversample != null ? rescoreConfig.maxOversample : maxOversample;
+                    qualityThreshold = rescoreConfig.qualityThreshold != null ? rescoreConfig.qualityThreshold : qualityThreshold;
+                } else if (oversample == null) {
+                    oversample = rescoreConfig.oversample;
+                }
             }
+
             boolean rescore = needsRescore(oversample);
-            if (rescore) {
-                // Will get k * oversample for rescoring, and get the top k
+
+            if (rescore && adaptiveRescore == false) {
+                // Fixed rescoring: Will get k * oversample for rescoring, and get the top k
                 adjustedK = Math.min((int) Math.ceil(k * oversample), OVERSAMPLE_LIMIT);
+                numCands = Math.max(adjustedK, numCands);
+            } else if (adaptiveRescore) {
+                // Adaptive rescoring: start with minimum oversample for initial query
+                adjustedK = Math.min((int) Math.ceil(k * minOversample), OVERSAMPLE_LIMIT);
                 numCands = Math.max(adjustedK, numCands);
             }
             Query knnQuery;
@@ -2893,13 +3005,26 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     )
                     : new ESKnnFloatVectorQuery(name(), queryVector, adjustedK, numCands, filter, knnSearchStrategy, hnswEarlyTermination);
             }
-            if (rescore) {
+            if (rescore && adaptiveRescore == false) {
+                // Fixed rescoring
                 knnQuery = RescoreKnnVectorQuery.fromInnerQuery(
                     name(),
                     queryVector,
                     similarity.vectorSimilarityFunction(indexVersionCreated, ElementType.FLOAT),
                     k,
                     adjustedK,
+                    knnQuery
+                );
+            } else if (adaptiveRescore) {
+                // Adaptive rescoring
+                knnQuery = RescoreKnnVectorQuery.createAdaptiveRescore(
+                    name(),
+                    queryVector,
+                    similarity.vectorSimilarityFunction(indexVersionCreated, ElementType.FLOAT),
+                    k,
+                    minOversample,
+                    maxOversample,
+                    qualityThreshold,
                     knnQuery
                 );
             }

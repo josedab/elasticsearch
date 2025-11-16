@@ -100,6 +100,40 @@ public abstract class RescoreKnnVectorQuery extends Query implements QueryProfil
         return new LateRescoreQuery(fieldName, floatTarget, vectorSimilarityFunction, k, rescoreK, innerQuery);
     }
 
+    /**
+     * Creates an adaptive rescore query that iteratively refines results.
+     *
+     * @param fieldName                 the name of the field containing the vector
+     * @param floatTarget              the target vector to compare against
+     * @param vectorSimilarityFunction the similarity function to apply
+     * @param k                        the number of top documents to return after rescoring
+     * @param minOversample            minimum oversample multiplier
+     * @param maxOversample            maximum oversample multiplier
+     * @param qualityThreshold         confidence threshold for early stopping
+     * @param innerQuery               the original Lucene query to rescore
+     */
+    public static RescoreKnnVectorQuery createAdaptiveRescore(
+        String fieldName,
+        float[] floatTarget,
+        VectorSimilarityFunction vectorSimilarityFunction,
+        int k,
+        float minOversample,
+        float maxOversample,
+        float qualityThreshold,
+        Query innerQuery
+    ) {
+        return new AdaptiveRescoreQuery(
+            fieldName,
+            floatTarget,
+            vectorSimilarityFunction,
+            k,
+            minOversample,
+            maxOversample,
+            qualityThreshold,
+            innerQuery
+        );
+    }
+
     public Query innerQuery() {
         return innerQuery;
     }
@@ -351,6 +385,130 @@ public abstract class RescoreKnnVectorQuery extends Query implements QueryProfil
                 }
                 queue.add(new ScoreDoc(doc + docBase, score));
             }
+        }
+    }
+
+    /**
+     * Adaptive rescoring query that iteratively increases oversample until results converge.
+     */
+    private static class AdaptiveRescoreQuery extends RescoreKnnVectorQuery {
+        private final float minOversample;
+        private final float maxOversample;
+        private final float qualityThreshold;
+        private static final float OVERSAMPLE_GROWTH_FACTOR = 1.5f;
+        private static final int MAX_ITERATIONS = 5;
+
+        private AdaptiveRescoreQuery(
+            String fieldName,
+            float[] floatTarget,
+            VectorSimilarityFunction vectorSimilarityFunction,
+            int k,
+            float minOversample,
+            float maxOversample,
+            float qualityThreshold,
+            Query innerQuery
+        ) {
+            super(fieldName, floatTarget, vectorSimilarityFunction, k, innerQuery);
+            this.minOversample = minOversample;
+            this.maxOversample = maxOversample;
+            this.qualityThreshold = qualityThreshold;
+        }
+
+        @Override
+        public Query rewrite(IndexSearcher searcher) throws IOException {
+            float currentOversample = minOversample;
+            TopDocs previousResults = null;
+            int iterations = 0;
+
+            while (currentOversample <= maxOversample && iterations < MAX_ITERATIONS) {
+                iterations++;
+
+                // Calculate candidates for this iteration
+                int rescoreK = Math.min((int) Math.ceil(k * currentOversample), 10000);
+
+                // Retrieve top rescoreK documents from the inner query
+                TopDocs topDocs = searcher.search(innerQuery, rescoreK);
+                vectorOperations = topDocs.totalHits.value();
+
+                // Rescore the candidates with full precision
+                var topDocsQuery = new KnnScoreDocQuery(topDocs.scoreDocs, searcher.getIndexReader());
+                var rescoreQuery = new DirectRescoreKnnVectorQuery(fieldName, floatTarget, topDocsQuery);
+                var rescoreTopDocs = searcher.search(rescoreQuery.rewrite(searcher), k);
+
+                // Check if we've converged
+                if (previousResults != null && hasConverged(rescoreTopDocs, previousResults, k)) {
+                    return new KnnScoreDocQuery(rescoreTopDocs.scoreDocs, searcher.getIndexReader());
+                }
+
+                previousResults = rescoreTopDocs;
+
+                // If we've reached max oversample, return current results
+                if (currentOversample >= maxOversample) {
+                    return new KnnScoreDocQuery(rescoreTopDocs.scoreDocs, searcher.getIndexReader());
+                }
+
+                // Increase oversample for next iteration
+                currentOversample = Math.min(currentOversample * OVERSAMPLE_GROWTH_FACTOR, maxOversample);
+            }
+
+            // Return the best results we have
+            return new KnnScoreDocQuery(previousResults.scoreDocs, searcher.getIndexReader());
+        }
+
+        /**
+         * Checks if the results have converged based on overlap and score stability.
+         */
+        private boolean hasConverged(TopDocs current, TopDocs previous, int k) {
+            if (previous == null || current.scoreDocs.length == 0 || previous.scoreDocs.length == 0) {
+                return false;
+            }
+
+            // Build set of doc IDs from previous results
+            var previousDocs = new java.util.HashSet<Integer>();
+            int checkSize = Math.min(k, previous.scoreDocs.length);
+            for (int i = 0; i < checkSize; i++) {
+                previousDocs.add(previous.scoreDocs[i].doc);
+            }
+
+            // Calculate overlap
+            int overlap = 0;
+            checkSize = Math.min(k, current.scoreDocs.length);
+            for (int i = 0; i < checkSize; i++) {
+                if (previousDocs.contains(current.scoreDocs[i].doc)) {
+                    overlap++;
+                }
+            }
+
+            float overlapRatio = (float) overlap / checkSize;
+
+            // Calculate score change
+            float scoreChange = 0.0f;
+            if (checkSize > 0) {
+                float currentTopScore = current.scoreDocs[0].score;
+                float previousTopScore = previous.scoreDocs[0].score;
+                if (previousTopScore > 0) {
+                    scoreChange = Math.abs(currentTopScore - previousTopScore) / previousTopScore;
+                }
+            }
+
+            // High confidence if top-k mostly unchanged and scores are stable
+            return overlapRatio >= qualityThreshold && scoreChange < 0.05f;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            if (super.equals(o) == false) return false;
+            AdaptiveRescoreQuery that = (AdaptiveRescoreQuery) o;
+            return Float.compare(that.minOversample, minOversample) == 0
+                && Float.compare(that.maxOversample, maxOversample) == 0
+                && Float.compare(that.qualityThreshold, qualityThreshold) == 0;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(super.hashCode(), minOversample, maxOversample, qualityThreshold);
         }
     }
 }

@@ -417,4 +417,70 @@ public class RescoreKnnVectorQueryTests extends ESTestCase {
             return in.size();
         }
     }
+
+    public void testAdaptiveRescoring() throws Exception {
+        int numDocs = randomIntBetween(50, 200);
+        int numDims = randomIntBetween(10, 100);
+        int k = randomIntBetween(5, 20);
+
+        var queryVector = randomVector(numDims);
+        var innerQuery = new KnnFloatVectorQuery(FIELD_NAME, randomVector(numDims), (int) (k * 2.0f));
+
+        try (Directory d = newDirectory()) {
+            addRandomDocuments(numDocs, d, numDims);
+
+            try (IndexReader reader = DirectoryReader.open(d)) {
+                // Test adaptive rescoring with different configurations
+                float minOversample = 1.5f;
+                float maxOversample = 6.0f;
+                float qualityThreshold = 0.95f;
+
+                RescoreKnnVectorQuery adaptiveRescoreQuery = RescoreKnnVectorQuery.createAdaptiveRescore(
+                    FIELD_NAME,
+                    queryVector,
+                    VectorSimilarityFunction.COSINE,
+                    k,
+                    minOversample,
+                    maxOversample,
+                    qualityThreshold,
+                    innerQuery
+                );
+
+                IndexSearcher searcher = newSearcher(reader, true, false);
+                TopDocs adaptiveDocs = searcher.search(adaptiveRescoreQuery, k);
+
+                // Verify we got k results
+                assertThat("Should return k results", adaptiveDocs.scoreDocs.length, equalTo(k));
+
+                // Verify scores are in descending order
+                for (int i = 1; i < adaptiveDocs.scoreDocs.length; i++) {
+                    assertThat(
+                        "Scores should be in descending order",
+                        adaptiveDocs.scoreDocs[i - 1].score,
+                        greaterThan(adaptiveDocs.scoreDocs[i].score)
+                    );
+                }
+
+                // Compare with fixed rescoring to ensure adaptive produces valid results
+                int fixedRescoreK = (int) (k * 3.0f);
+                RescoreKnnVectorQuery fixedRescoreQuery = RescoreKnnVectorQuery.fromInnerQuery(
+                    FIELD_NAME,
+                    queryVector,
+                    VectorSimilarityFunction.COSINE,
+                    k,
+                    fixedRescoreK,
+                    innerQuery
+                );
+
+                TopDocs fixedDocs = searcher.search(fixedRescoreQuery, k);
+                assertThat("Fixed rescoring should also return k results", fixedDocs.scoreDocs.length, equalTo(k));
+
+                // Both should produce valid, scored results
+                // The exact results might differ, but both should be valid
+                for (ScoreDoc doc : adaptiveDocs.scoreDocs) {
+                    assertThat("Adaptive scores should be positive", doc.score, greaterThan(0.0f));
+                }
+            }
+        }
+    }
 }
