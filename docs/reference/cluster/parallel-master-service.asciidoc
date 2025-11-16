@@ -1,0 +1,219 @@
+[[parallel-master-service]]
+== Parallel Master Service Execution
+
+The Parallel Master Service feature enables concurrent processing of independent cluster state updates,
+significantly improving throughput for multi-tenant and high-load deployments.
+
+[discrete]
+=== Overview
+
+By default, Elasticsearch processes all cluster state updates sequentially through a single thread.
+This design simplifies consistency guarantees but limits throughput to approximately 500 operations per second.
+
+The Parallel Master Service analyzes task dependencies and executes independent tasks concurrently,
+potentially increasing throughput by 5-10× for workloads with many independent operations.
+
+[discrete]
+=== Configuration
+
+[discrete]
+==== Enable Parallel Execution
+
+To enable parallel execution, set the following cluster setting:
+
+[source,console]
+----
+PUT /_cluster/settings
+{
+  "persistent": {
+    "cluster.master_service.parallel.enabled": true
+  }
+}
+----
+
+[discrete]
+==== Configure Thread Pool Size
+
+Configure the number of threads for parallel execution:
+
+[source,console]
+----
+PUT /_cluster/settings
+{
+  "persistent": {
+    "cluster.master_service.parallel.threads": 4
+  }
+}
+----
+
+NOTE: The default is the number of available CPU cores on the master node.
+Higher values may improve throughput but increase CPU and memory usage.
+
+[discrete]
+==== Configure Maximum Concurrent Groups
+
+Limit the number of task groups executing concurrently to prevent resource exhaustion:
+
+[source,console]
+----
+PUT /_cluster/settings
+{
+  "persistent": {
+    "cluster.master_service.parallel.max_concurrent_groups": 8
+  }
+}
+----
+
+[discrete]
+=== How It Works
+
+[discrete]
+==== Dependency Analysis
+
+Tasks are grouped by their dependencies:
+
+* *Cluster-level*: Operations affecting global cluster state (must be serialized)
+* *Index-level*: Operations affecting specific indices (can run in parallel for different indices)
+* *Shard-level*: Operations affecting specific shards (finest granularity)
+* *Tenant-level*: Operations affecting specific tenants (for multi-tenant deployments)
+
+[discrete]
+==== Execution Model
+
+1. Tasks are submitted to the master service
+2. Dependency analysis groups tasks by their dependencies
+3. Independent groups execute in parallel
+4. Results are merged into a single cluster state update
+5. The merged state is published to the cluster
+
+[discrete]
+==== Safety Guarantees
+
+* Tasks with the same dependency are never executed in parallel
+* Conflicts are detected and prevented
+* The merged cluster state is validated before publication
+* Rollback mechanisms handle partial failures
+
+[discrete]
+=== Monitoring
+
+[discrete]
+==== View Parallel Execution Statistics
+
+Monitor parallel execution performance:
+
+[source,console]
+----
+GET /_cluster/stats
+----
+
+The response includes parallel execution metrics:
+
+[source,console-result]
+----
+{
+  "parallel_execution": {
+    "enabled": true,
+    "threads": 4,
+    "statistics": {
+      "total_task_groups": 1245,
+      "parallel_groups_executed": 892,
+      "serialized_groups_executed": 353,
+      "avg_parallelism": "3.2",
+      "conflicts_detected": 23,
+      "rollbacks": 0
+    },
+    "performance": {
+      "parallel_execution_percentage": "71.6%",
+      "estimated_throughput_improvement": "3.2x"
+    }
+  }
+}
+----
+
+[discrete]
+=== Best Practices
+
+[discrete]
+==== When to Enable
+
+Parallel execution is most beneficial for:
+
+* Multi-tenant clusters with many independent operations
+* High-throughput deployments with >100 cluster state updates per second
+* Clusters with many indices (>1000)
+
+[discrete]
+==== When to Disable
+
+Consider disabling parallel execution if:
+
+* Your cluster has <100 indices
+* Cluster state updates are infrequent (<50/sec)
+* You're experiencing stability issues (disable and report as bug)
+
+[discrete]
+==== Implementing Dependency-Aware Tasks
+
+To enable your custom tasks to participate in parallel execution,
+implement the `DependencyAware` interface:
+
+[source,java]
+----
+public class CreateIndexTask implements ClusterStateTaskListener, DependencyAware {
+    private final String indexName;
+
+    public CreateIndexTask(String indexName) {
+        this.indexName = indexName;
+    }
+
+    @Override
+    public DependencyKey getDependencyKey() {
+        // This task only affects one index, so it can run in parallel
+        // with tasks affecting other indices
+        return DependencyKey.forIndex(indexName);
+    }
+
+    @Override
+    public void onFailure(Exception e) {
+        // Handle failure
+    }
+}
+----
+
+[discrete]
+=== Troubleshooting
+
+[discrete]
+==== High Conflict Rate
+
+If `conflicts_detected` is high (>10% of `total_task_groups`):
+
+* Tasks may not be implementing `DependencyAware` correctly
+* Consider using finer-grained dependencies (e.g., shard-level instead of index-level)
+
+[discrete]
+==== Performance Degradation
+
+If parallel execution is slower than serial:
+
+* Reduce `parallel.threads` (may have too much contention)
+* Reduce `max_concurrent_groups` (may have too much memory pressure)
+* Check if dependency analysis overhead is too high (many small tasks)
+
+[discrete]
+==== Rollbacks
+
+If `rollbacks` is non-zero:
+
+* Indicates partial failures during parallel execution
+* Check master node logs for error details
+* Consider disabling parallel execution if rollbacks are frequent
+
+[discrete]
+=== Limitations
+
+* Not all task types support parallel execution (tasks not implementing `DependencyAware` use cluster-level dependency)
+* Overhead of dependency analysis may reduce performance for small batches
+* Requires more CPU and memory on master nodes
+* Experimental feature (subject to change in future versions)
