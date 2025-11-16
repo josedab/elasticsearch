@@ -1,0 +1,177 @@
+[[cluster-formation-debugger]]
+== Cluster Formation Debugger
+
+The Cluster Formation Debugger provides real-time visualization and debugging
+information for Elasticsearch cluster formation issues. This feature helps
+operators quickly diagnose and resolve common cluster formation problems.
+
+[discrete]
+=== API Endpoints
+
+The debugger exposes two endpoints:
+
+* `GET /_debug/cluster_formation` - Returns JSON data about cluster formation status
+* `GET /_plugins/formation_debugger` - Provides an interactive web UI for visualization
+
+[discrete]
+=== REST API
+
+The REST API endpoint returns detailed information about:
+
+* Discovered nodes and their health status
+* Current voting configuration
+* Detected problems with remediation steps
+
+.Example request
+[source,console]
+----
+GET /_debug/cluster_formation
+----
+
+.Example response
+[source,js]
+----
+{
+  "status": "forming",
+  "discovered_nodes": [
+    {
+      "id": "node-1",
+      "name": "master-1",
+      "transport_address": "10.0.1.5:9300",
+      "roles": ["master", "data"],
+      "term": 5,
+      "mode": "CANDIDATE",
+      "health": "healthy"
+    }
+  ],
+  "voting_config": {
+    "nodes": ["node-1", "node-2", "node-3"],
+    "quorum_size": 2,
+    "votes_received": ["node-1", "node-2"],
+    "votes_needed": 1
+  },
+  "problems": [
+    {
+      "type": "unreachable_node",
+      "node": "node-3",
+      "description": "Node node-3 is in voting config but not discovered",
+      "remediation": [
+        "Check if node is running: systemctl status elasticsearch",
+        "Check network connectivity from this node",
+        "Check firewall rules on port 9300",
+        "If node is permanently gone: POST /_cluster/voting_config_exclusions?node_names=node-3"
+      ]
+    }
+  ]
+}
+----
+// NOTCONSOLE
+
+[discrete]
+=== Web UI
+
+The interactive web UI provides:
+
+* Real-time node discovery visualization
+* Voting configuration status with progress indicators
+* Problem detection with actionable remediation steps
+* Auto-refresh every 5 seconds
+
+Access the web UI at: `http://localhost:9200/_plugins/formation_debugger`
+
+[discrete]
+=== Response Fields
+
+`status`::
+(string) Overall cluster formation status: `formed`, `forming`, or `failed`
+
+`discovered_nodes`::
+(array) List of discovered nodes with their details
+
+`discovered_nodes.id`::
+(string) Unique identifier for the node
+
+`discovered_nodes.name`::
+(string) Human-readable node name
+
+`discovered_nodes.transport_address`::
+(string) Network address for node-to-node communication
+
+`discovered_nodes.roles`::
+(array) Node roles (e.g., master, data, ingest)
+
+`discovered_nodes.term`::
+(long) Current term number for this node
+
+`discovered_nodes.mode`::
+(string) Node coordination mode: `CANDIDATE` or `FOLLOWER`
+
+`discovered_nodes.health`::
+(string) Node health status: `healthy` or `unhealthy`
+
+`voting_config`::
+(object) Current voting configuration information
+
+`voting_config.nodes`::
+(array) Node IDs that are part of the voting configuration
+
+`voting_config.quorum_size`::
+(integer) Number of nodes needed for quorum
+
+`voting_config.votes_received`::
+(array) Node IDs from which votes have been received
+
+`voting_config.votes_needed`::
+(integer) Additional votes needed to form cluster
+
+`problems`::
+(array) Detected problems with remediation steps
+
+`problems.type`::
+(string) Problem type: `unreachable_node`, `no_quorum`, etc.
+
+`problems.node`::
+(string) Node ID associated with the problem (if applicable)
+
+`problems.description`::
+(string) Human-readable problem description
+
+`problems.remediation`::
+(array) List of suggested remediation steps
+
+[discrete]
+=== Common Use Cases
+
+[discrete]
+==== Diagnosing Split Brain
+
+When nodes cannot agree on a master, the debugger shows:
+
+* Which nodes are discovered
+* Current voting configuration
+* Missing nodes that prevent quorum
+
+[discrete]
+==== Troubleshooting Bootstrap Issues
+
+During initial cluster setup, the debugger helps identify:
+
+* Whether all nodes in `cluster.initial_master_nodes` are reachable
+* Network connectivity problems
+* Configuration mismatches
+
+[discrete]
+==== Handling Node Failures
+
+When a master-eligible node fails, the debugger provides:
+
+* Clear indication of which node is unreachable
+* Exact commands to exclude the failed node
+* Status of remaining nodes and quorum requirements
+
+[discrete]
+=== Limitations
+
+* This is a debugging tool intended for development and troubleshooting
+* The endpoint does not require authentication and should not be exposed publicly
+* Data is point-in-time and may not reflect all cluster states during rapid changes
