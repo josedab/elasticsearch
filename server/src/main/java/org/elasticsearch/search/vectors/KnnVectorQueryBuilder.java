@@ -24,6 +24,7 @@ import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NestedObjectMapper;
+import org.elasticsearch.index.mapper.vectors.DenseVectorArrayFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
@@ -572,12 +573,11 @@ public class KnnVectorQueryBuilder extends AbstractQueryBuilder<KnnVectorQueryBu
         if (fieldType == null) {
             return new MatchNoDocsQuery();
         }
-        if (fieldType instanceof DenseVectorFieldType == false) {
+        if (fieldType instanceof DenseVectorFieldType == false && fieldType instanceof DenseVectorArrayFieldMapper.DenseVectorArrayFieldType == false) {
             throw new IllegalArgumentException(
-                "[" + NAME + "] queries are only supported on [" + DenseVectorFieldMapper.CONTENT_TYPE + "] fields"
+                "[" + NAME + "] queries are only supported on [" + DenseVectorFieldMapper.CONTENT_TYPE + "] and [" + DenseVectorArrayFieldMapper.CONTENT_TYPE + "] fields"
             );
         }
-        DenseVectorFieldType vectorFieldType = (DenseVectorFieldType) fieldType;
 
         List<Query> filtersInitial = new ArrayList<>(filterQueries.size());
         for (QueryBuilder query : this.filterQueries) {
@@ -586,6 +586,19 @@ public class KnnVectorQueryBuilder extends AbstractQueryBuilder<KnnVectorQueryBu
         if (context.getAliasFilter() != null) {
             filtersInitial.add(context.getAliasFilter().toQuery(context));
         }
+
+        // Handle dense_vector_array fields differently
+        if (fieldType instanceof DenseVectorArrayFieldMapper.DenseVectorArrayFieldType) {
+            return createDenseVectorArrayQuery(
+                (DenseVectorArrayFieldMapper.DenseVectorArrayFieldType) fieldType,
+                context,
+                k,
+                adjustedNumCands,
+                filtersInitial
+            );
+        }
+
+        DenseVectorFieldType vectorFieldType = (DenseVectorFieldType) fieldType;
 
         String parentPath = context.nestedLookup().getNestedParent(fieldName);
         BitSetProducer parentBitSet = null;
@@ -647,6 +660,30 @@ public class KnnVectorQueryBuilder extends AbstractQueryBuilder<KnnVectorQueryBu
             parentBitSet,
             heuristic,
             hnswEarlyTermination
+        );
+    }
+
+    private Query createDenseVectorArrayQuery(
+        DenseVectorArrayFieldMapper.DenseVectorArrayFieldType vectorFieldType,
+        SearchExecutionContext context,
+        int k,
+        int adjustedNumCands,
+        List<Query> filtersInitial
+    ) {
+        // For now, we don't support nested queries with dense_vector_array
+        // TODO: Add nested query support for dense_vector_array
+        Query filterQuery = buildFilterQuery(filtersInitial);
+
+        DenseVectorFieldMapper.FilterHeuristic heuristic = context.getIndexSettings().getHnswFilterHeuristic();
+
+        return vectorFieldType.createKnnQuery(
+            queryVector,
+            k,
+            adjustedNumCands,
+            vectorFieldType.getMaxVectors(),
+            null, // Use default aggregation from field mapping
+            filterQuery,
+            heuristic
         );
     }
 
