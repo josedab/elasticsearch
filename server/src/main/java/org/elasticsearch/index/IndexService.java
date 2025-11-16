@@ -1397,6 +1397,163 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         return clearedAtLeastOne;
     }
 
+    /**
+     * Warms HNSW vector graphs by reading them into memory.
+     * Returns a tuple of (number of graphs warmed, total bytes warmed).
+     */
+    public org.elasticsearch.core.Tuple<Integer, Long> warmVectorGraphs(org.elasticsearch.index.shard.IndexShard shard, String... fields) {
+        try {
+            org.elasticsearch.index.engine.Engine.Searcher searcher = shard.acquireSearcher("vector_graph_warming");
+            try {
+                org.apache.lucene.index.DirectoryReader reader = searcher.getDirectoryReader();
+                int graphsWarmed = 0;
+                long bytesWarmed = 0;
+
+                // Iterate over all segments
+                for (org.apache.lucene.index.LeafReaderContext ctx : reader.leaves()) {
+                    org.apache.lucene.index.LeafReader leafReader = ctx.reader();
+                    org.apache.lucene.index.FieldInfos fieldInfos = leafReader.getFieldInfos();
+
+                    // Iterate over all fields
+                    for (org.apache.lucene.index.FieldInfo fieldInfo : fieldInfos) {
+                        // Check if this is a vector field
+                        if (fieldInfo.hasVectorValues()) {
+                            // If specific fields are requested, filter by field name
+                            if (fields.length > 0) {
+                                boolean matchesFilter = false;
+                                for (String field : fields) {
+                                    if (fieldInfo.name.equals(field)) {
+                                        matchesFilter = true;
+                                        break;
+                                    }
+                                }
+                                if (!matchesFilter) {
+                                    continue;
+                                }
+                            }
+
+                            // Warm the graph by reading it
+                            try {
+                                org.apache.lucene.index.VectorEncoding encoding = fieldInfo.getVectorEncoding();
+                                if (encoding == org.apache.lucene.index.VectorEncoding.FLOAT32) {
+                                    org.apache.lucene.index.FloatVectorValues vectorValues = leafReader.getFloatVectorValues(
+                                        fieldInfo.name
+                                    );
+                                    if (vectorValues != null) {
+                                        int dimension = fieldInfo.getVectorDimension();
+                                        long bytes = warmFloatVectorGraph(vectorValues, dimension);
+                                        graphsWarmed++;
+                                        bytesWarmed += bytes;
+                                    }
+                                } else if (encoding == org.apache.lucene.index.VectorEncoding.BYTE) {
+                                    org.apache.lucene.index.ByteVectorValues vectorValues = leafReader.getByteVectorValues(
+                                        fieldInfo.name
+                                    );
+                                    if (vectorValues != null) {
+                                        int dimension = fieldInfo.getVectorDimension();
+                                        long bytes = warmByteVectorGraph(vectorValues, dimension);
+                                        graphsWarmed++;
+                                        bytesWarmed += bytes;
+                                    }
+                                }
+                            } catch (Exception e) {
+                                // Log and continue with next field
+                                logger.warn("Failed to warm vector graph for field: " + fieldInfo.name, e);
+                            }
+                        }
+                    }
+                }
+
+                return org.elasticsearch.core.Tuple.tuple(graphsWarmed, bytesWarmed);
+            } finally {
+                searcher.close();
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to warm vector graphs for shard: " + shard.shardId(), e);
+            return org.elasticsearch.core.Tuple.tuple(0, 0L);
+        }
+    }
+
+    /**
+     * Warms a float vector graph by iterating through all vectors and their neighbors.
+     */
+    private long warmFloatVectorGraph(org.apache.lucene.index.FloatVectorValues vectorValues, int dimension) throws java.io.IOException {
+        long bytesWarmed = 0;
+        int docId;
+
+        // Iterate through all vectors to force loading into memory
+        while ((docId = vectorValues.nextDoc()) != org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS) {
+            float[] vector = vectorValues.vectorValue();
+            bytesWarmed += vector.length * Float.BYTES;
+
+            // Access the graph structure if available
+            org.apache.lucene.util.hnsw.HnswGraph graph = ((org.apache.lucene.index.KnnVectorValues) vectorValues).getGraph();
+            if (graph != null) {
+                // Traverse the graph to warm it
+                warmHnswGraph(graph, docId);
+                // Estimate graph size (approximate)
+                bytesWarmed += estimateHnswGraphSize(graph);
+            }
+        }
+
+        return bytesWarmed;
+    }
+
+    /**
+     * Warms a byte vector graph by iterating through all vectors and their neighbors.
+     */
+    private long warmByteVectorGraph(org.apache.lucene.index.ByteVectorValues vectorValues, int dimension) throws java.io.IOException {
+        long bytesWarmed = 0;
+        int docId;
+
+        // Iterate through all vectors to force loading into memory
+        while ((docId = vectorValues.nextDoc()) != org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS) {
+            byte[] vector = vectorValues.vectorValue();
+            bytesWarmed += vector.length;
+
+            // Access the graph structure if available
+            org.apache.lucene.util.hnsw.HnswGraph graph = ((org.apache.lucene.index.KnnVectorValues) vectorValues).getGraph();
+            if (graph != null) {
+                // Traverse the graph to warm it
+                warmHnswGraph(graph, docId);
+                // Estimate graph size (approximate)
+                bytesWarmed += estimateHnswGraphSize(graph);
+            }
+        }
+
+        return bytesWarmed;
+    }
+
+    /**
+     * Warms the HNSW graph by seeking through neighbors to force page loads.
+     */
+    private void warmHnswGraph(org.apache.lucene.util.hnsw.HnswGraph graph, int node) throws java.io.IOException {
+        // Seek to the node at each layer to force loading the graph structure
+        for (int level = 0; level <= graph.numLevels(); level++) {
+            try {
+                graph.seek(level, node);
+                // Read neighbors to force page loads
+                int neighbor;
+                while ((neighbor = graph.nextNeighbor()) != org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS) {
+                    // Just iterate to force loading
+                }
+            } catch (Exception e) {
+                // Continue if we can't access this level
+                break;
+            }
+        }
+    }
+
+    /**
+     * Estimates the size of an HNSW graph in bytes.
+     */
+    private long estimateHnswGraphSize(org.apache.lucene.util.hnsw.HnswGraph graph) {
+        // Rough estimate: each node has ~M neighbors per level, M typically 16-32
+        // Each neighbor reference is ~4 bytes
+        // This is a very rough estimate
+        return graph.size() * 16L * 4L; // Assuming average of 16 neighbors per node
+    }
+
     public static Map<String, MappedFieldType> parseRuntimeMappings(
         Map<String, Object> runtimeMappings,
         MapperService mapperService,

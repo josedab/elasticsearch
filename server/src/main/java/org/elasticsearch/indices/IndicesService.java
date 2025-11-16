@@ -1900,6 +1900,21 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
+     * Warms HNSW vector graphs for the given shard id if the shard is still allocated on this node.
+     * Returns a tuple of (number of graphs warmed, total bytes warmed).
+     */
+    public org.elasticsearch.core.Tuple<Integer, Long> warmVectorGraphs(ShardId shardId, String... fields) {
+        final IndexService service = indexService(shardId.getIndex());
+        if (service != null) {
+            IndexShard shard = service.getShardOrNull(shardId.id());
+            if (shard != null) {
+                return service.warmVectorGraphs(shard, fields);
+            }
+        }
+        return org.elasticsearch.core.Tuple.tuple(0, 0L);
+    }
+
+    /**
      * Returns a function which given an index name, returns a predicate which fields must match in order to be returned by get mappings,
      * get index, get field mappings and field capabilities API. Useful to filter the fields that such API return.
      * The predicate receives the field name as input argument. In case multiple plugins register a field filter through
