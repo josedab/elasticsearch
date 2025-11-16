@@ -101,6 +101,7 @@ import org.elasticsearch.indices.IndicesRequestCache;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.ShardLimitValidator;
 import org.elasticsearch.indices.analysis.HunspellService;
+import org.elasticsearch.indices.breaker.AdaptiveCircuitBreakerService;
 import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
@@ -362,6 +363,17 @@ public final class ClusterSettings extends AbstractScopedSettings {
         HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_OVERHEAD_SETTING,
         HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING,
         HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING,
+        AdaptiveCircuitBreakerService.ADAPTIVE_ENABLED_SETTING,
+        AdaptiveCircuitBreakerService.ADJUSTMENT_INTERVAL_SETTING,
+        AdaptiveCircuitBreakerService.COLLECTION_INTERVAL_SETTING,
+        AdaptiveCircuitBreakerService.SAFETY_MARGIN_SETTING,
+        AdaptiveCircuitBreakerService.MAX_ADJUSTMENT_RATE_SETTING,
+        AdaptiveCircuitBreakerService.REQUEST_BREAKER_ADAPTIVE_SETTING,
+        AdaptiveCircuitBreakerService.REQUEST_BREAKER_MIN_LIMIT_SETTING,
+        AdaptiveCircuitBreakerService.REQUEST_BREAKER_MAX_LIMIT_SETTING,
+        AdaptiveCircuitBreakerService.FIELDDATA_BREAKER_ADAPTIVE_SETTING,
+        AdaptiveCircuitBreakerService.FIELDDATA_BREAKER_MIN_LIMIT_SETTING,
+        AdaptiveCircuitBreakerService.FIELDDATA_BREAKER_MAX_LIMIT_SETTING,
         IndexModule.NODE_STORE_ALLOW_MMAP,
         IndexSettings.NODE_DEFAULT_REFRESH_INTERVAL_SETTING,
         ClusterApplierService.CLUSTER_SERVICE_SLOW_TASK_LOGGING_THRESHOLD_SETTING,

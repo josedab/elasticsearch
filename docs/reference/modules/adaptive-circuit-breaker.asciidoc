@@ -1,0 +1,212 @@
+[[adaptive-circuit-breaker]]
+=== Adaptive Circuit Breaker
+
+The adaptive circuit breaker automatically adjusts circuit breaker limits based on historical memory usage patterns, heap utilization trends, and workload characteristics. This replaces the traditional fixed-limit approach with intelligent, self-tuning limits that maximize resource utilization while maintaining stability.
+
+[discrete]
+==== Overview
+
+Traditional circuit breakers use fixed percentage limits (e.g., 60% for REQUEST, 40% for FIELDDATA) that:
+
+* Leave resources unused in over-provisioned clusters
+* Trip unnecessarily in clusters with stable, predictable workloads
+* Don't adapt to changing usage patterns
+
+The adaptive circuit breaker solves these problems by:
+
+* Collecting memory usage statistics over time
+* Computing optimal limits based on percentile analysis (P99)
+* Gradually adjusting limits with safety margins
+* Monitoring for regressions and rolling back if needed
+
+[discrete]
+==== Configuration
+
+[discrete]
+===== Enable Adaptive Breakers
+
+To enable adaptive circuit breaker adjustments globally:
+
+[source,console]
+--------------------------------------------------
+PUT /_cluster/settings
+{
+  "persistent": {
+    "indices.breaker.adaptive.enabled": true
+  }
+}
+--------------------------------------------------
+
+[discrete]
+===== Global Settings
+
+The following settings control the global behavior of adaptive circuit breakers:
+
+`indices.breaker.adaptive.enabled`::
+    (Dynamic, boolean) Enable or disable adaptive circuit breaker adjustments. Default: `false`.
+
+`indices.breaker.adaptive.adjustment_interval`::
+    (Dynamic, time value) How frequently to adjust circuit breaker limits. Default: `5m` (5 minutes).
+
+`indices.breaker.adaptive.collection_interval`::
+    (Dynamic, time value) How frequently to collect memory usage statistics. Default: `1m` (1 minute).
+
+`indices.breaker.adaptive.safety_margin`::
+    (Dynamic, double) Safety margin multiplier applied to P99 usage when calculating optimal limits. Default: `1.25` (25% headroom).
+
+`indices.breaker.adaptive.max_adjustment_rate`::
+    (Dynamic, double) Maximum percentage change per adjustment to prevent oscillation. Default: `0.1` (10% change).
+
+[discrete]
+===== Per-Breaker Settings
+
+Configure adaptive behavior for individual circuit breakers:
+
+[discrete]
+====== Request Breaker
+
+`indices.breaker.request.adaptive`::
+    (Dynamic, boolean) Enable adaptive adjustments for the request breaker. Default: `true`.
+
+`indices.breaker.request.min_limit`::
+    (Dynamic, byte size) Minimum allowed limit for the request breaker. Default: `40%`.
+
+`indices.breaker.request.max_limit`::
+    (Dynamic, byte size) Maximum allowed limit for the request breaker. Default: `80%`.
+
+[discrete]
+====== Fielddata Breaker
+
+`indices.breaker.fielddata.adaptive`::
+    (Dynamic, boolean) Enable adaptive adjustments for the fielddata breaker. Default: `true`.
+
+`indices.breaker.fielddata.min_limit`::
+    (Dynamic, byte size) Minimum allowed limit for the fielddata breaker. Default: `30%`.
+
+`indices.breaker.fielddata.max_limit`::
+    (Dynamic, byte size) Maximum allowed limit for the fielddata breaker. Default: `60%`.
+
+[discrete]
+==== Example Configurations
+
+[discrete]
+===== Conservative Configuration
+
+For production clusters that prioritize stability:
+
+[source,console]
+--------------------------------------------------
+PUT /_cluster/settings
+{
+  "persistent": {
+    "indices.breaker.adaptive.enabled": true,
+    "indices.breaker.adaptive.safety_margin": 1.5,
+    "indices.breaker.adaptive.max_adjustment_rate": 0.05,
+    "indices.breaker.request.max_limit": "70%"
+  }
+}
+--------------------------------------------------
+
+[discrete]
+===== Aggressive Configuration
+
+For clusters with stable, predictable workloads:
+
+[source,console]
+--------------------------------------------------
+PUT /_cluster/settings
+{
+  "persistent": {
+    "indices.breaker.adaptive.enabled": true,
+    "indices.breaker.adaptive.safety_margin": 1.15,
+    "indices.breaker.adaptive.max_adjustment_rate": 0.15,
+    "indices.breaker.request.max_limit": "85%"
+  }
+}
+--------------------------------------------------
+
+[discrete]
+===== Disable Adaptive for Specific Breaker
+
+Keep adaptive enabled globally but disable for fielddata:
+
+[source,console]
+--------------------------------------------------
+PUT /_cluster/settings
+{
+  "persistent": {
+    "indices.breaker.adaptive.enabled": true,
+    "indices.breaker.fielddata.adaptive": false
+  }
+}
+--------------------------------------------------
+
+[discrete]
+==== Monitoring
+
+Monitor adaptive circuit breaker behavior and effectiveness:
+
+[source,console]
+--------------------------------------------------
+GET /_nodes/stats/breaker
+--------------------------------------------------
+
+The response includes standard circuit breaker statistics. In future versions, dedicated adaptive statistics will show:
+
+* Current vs. recommended limits
+* Number of adjustments in the last 24 hours
+* P99 usage statistics
+* Estimated trips prevented
+* Headroom utilization percentage
+
+[discrete]
+==== How It Works
+
+The adaptive circuit breaker follows this process:
+
+1. *Collection*: Every minute (configurable), collect a snapshot of memory usage for each breaker
+2. *History*: Maintain a circular buffer of ~2000 snapshots (approximately 7 days at default interval)
+3. *Analysis*: Calculate percentiles (P50, P95, P99) and detect usage trends
+4. *Calculation*: Compute optimal limit as `P99 usage × safety margin`
+5. *Adjustment*: Gradually move current limit toward optimal (max 10% change per adjustment)
+6. *Constraints*: Clamp to configured min/max bounds
+7. *Safety*: If recent trips detected, be more conservative (reduce by 10%)
+
+[discrete]
+==== Best Practices
+
+* *Learning Period*: Allow 7-14 days for the system to learn usage patterns before evaluating effectiveness
+* *Monitor Trends*: Watch for sustained increases in memory usage that might indicate application changes
+* *Conservative Margins*: Use higher safety margins (1.3-1.5) for critical production clusters
+* *Gradual Rollout*: Enable on a subset of nodes first to validate behavior
+* *Review Adjustments*: Periodically review adjustment logs to understand limit changes
+* *Disable During Incidents*: Consider disabling adaptive mode during cluster instability
+
+[discrete]
+==== Troubleshooting
+
+[discrete]
+===== Limits Not Adjusting
+
+Check that:
+* Adaptive mode is enabled: `indices.breaker.adaptive.enabled: true`
+* Per-breaker adaptive is enabled (e.g., `indices.breaker.request.adaptive: true`)
+* Sufficient history exists (wait at least 10 collection intervals)
+* Changes exceed the 5% threshold
+
+[discrete]
+===== Too Many Trips
+
+If circuit breaker trips increase after enabling adaptive mode:
+* Increase `safety_margin` to 1.3 or 1.5
+* Reduce `max_adjustment_rate` to slow down changes
+* Lower `max_limit` to cap aggressive adjustments
+* Review application code for memory leaks or inefficient queries
+
+[discrete]
+===== Oscillating Limits
+
+If limits fluctuate excessively:
+* Reduce `max_adjustment_rate` (try 0.05)
+* Increase `adjustment_interval` (try 10m or 15m)
+* Check for workload volatility in your application
