@@ -20,6 +20,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.index.engine.IncrementalMergePolicy;
 
 /**
  * A shard in elasticsearch is a Lucene index, and a Lucene index is broken
@@ -115,6 +116,9 @@ public final class MergePolicyConfig {
     private volatile Type mergePolicyType;
     private final ByteSizeValue defaultMaxMergedSegment;
     private final ByteSizeValue defaultMaxTimeBasedMergedSegment;
+    private volatile boolean incrementalMergeEnabled;
+    private volatile double incrementalUnchangedRatioThreshold;
+    private volatile int incrementalMaxReferenceDepth;
 
     public static final double DEFAULT_EXPUNGE_DELETES_ALLOWED = 10d;
     public static final ByteSizeValue DEFAULT_FLOOR_SEGMENT = ByteSizeValue.of(2, ByteSizeUnit.MB);
@@ -271,6 +275,27 @@ public final class MergePolicyConfig {
         Property.IndexScope,
         Property.ServerlessPublic
     );
+    public static final Setting<Boolean> INDEX_MERGE_POLICY_INCREMENTAL_ENABLED_SETTING = Setting.boolSetting(
+        "index.merge.policy.incremental.enabled",
+        false,
+        Property.Dynamic,
+        Property.IndexScope
+    );
+    public static final Setting<Double> INDEX_MERGE_POLICY_INCREMENTAL_UNCHANGED_RATIO_THRESHOLD_SETTING = Setting.doubleSetting(
+        "index.merge.policy.incremental.unchanged_ratio_threshold",
+        0.5d,
+        0.0d,
+        1.0d,
+        Property.Dynamic,
+        Property.IndexScope
+    );
+    public static final Setting<Integer> INDEX_MERGE_POLICY_INCREMENTAL_MAX_REFERENCE_DEPTH_SETTING = Setting.intSetting(
+        "index.merge.policy.incremental.max_reference_depth",
+        5,
+        0,
+        Property.Dynamic,
+        Property.IndexScope
+    );
     // don't convert to Setting<> and register... we only set this in tests and register via a plugin
     public static final String INDEX_MERGE_ENABLED = "index.merge.enabled";
 
@@ -286,6 +311,11 @@ public final class MergePolicyConfig {
         double segmentsPerTier = indexSettings.getValue(INDEX_MERGE_POLICY_SEGMENTS_PER_TIER_SETTING);
         int mergeFactor = indexSettings.getValue(INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING);
         double deletesPctAllowed = indexSettings.getValue(INDEX_MERGE_POLICY_DELETES_PCT_ALLOWED_SETTING);
+        this.incrementalMergeEnabled = indexSettings.getValue(INDEX_MERGE_POLICY_INCREMENTAL_ENABLED_SETTING);
+        this.incrementalUnchangedRatioThreshold = indexSettings.getValue(
+            INDEX_MERGE_POLICY_INCREMENTAL_UNCHANGED_RATIO_THRESHOLD_SETTING
+        );
+        this.incrementalMaxReferenceDepth = indexSettings.getValue(INDEX_MERGE_POLICY_INCREMENTAL_MAX_REFERENCE_DEPTH_SETTING);
         this.mergesEnabled = indexSettings.getSettings().getAsBoolean(INDEX_MERGE_ENABLED, true);
         if (mergesEnabled == false) {
             logger.warn(
@@ -366,6 +396,36 @@ public final class MergePolicyConfig {
         // LogByteSizeMergePolicy doesn't have a similar configuration option
     }
 
+    void setIncrementalMergeEnabled(boolean enabled) {
+        this.incrementalMergeEnabled = enabled;
+    }
+
+    boolean isIncrementalMergeEnabled() {
+        return incrementalMergeEnabled;
+    }
+
+    void setIncrementalUnchangedRatioThreshold(double threshold) {
+        if (threshold < 0.0 || threshold > 1.0) {
+            throw new IllegalArgumentException("incrementalUnchangedRatioThreshold must be between 0.0 and 1.0, got: " + threshold);
+        }
+        this.incrementalUnchangedRatioThreshold = threshold;
+    }
+
+    double getIncrementalUnchangedRatioThreshold() {
+        return incrementalUnchangedRatioThreshold;
+    }
+
+    void setIncrementalMaxReferenceDepth(int depth) {
+        if (depth < 0) {
+            throw new IllegalArgumentException("incrementalMaxReferenceDepth must be non-negative, got: " + depth);
+        }
+        this.incrementalMaxReferenceDepth = depth;
+    }
+
+    int getIncrementalMaxReferenceDepth() {
+        return incrementalMaxReferenceDepth;
+    }
+
     private int adjustMaxMergeAtOnceIfNeeded(int maxMergeAtOnce, double segmentsPerTier) {
         // fixing maxMergeAtOnce, see TieredMergePolicy#setMaxMergeAtOnce
         if (segmentsPerTier < maxMergeAtOnce) {
@@ -390,7 +450,14 @@ public final class MergePolicyConfig {
         if (mergesEnabled == false) {
             return NoMergePolicy.INSTANCE;
         }
-        return mergePolicyType.getMergePolicy(this, isTimeBasedIndex);
+        MergePolicy basePolicy = mergePolicyType.getMergePolicy(this, isTimeBasedIndex);
+
+        // Wrap with IncrementalMergePolicy if enabled
+        if (incrementalMergeEnabled) {
+            return new IncrementalMergePolicy(basePolicy, incrementalUnchangedRatioThreshold, incrementalMaxReferenceDepth, true);
+        }
+
+        return basePolicy;
     }
 
     private static CompoundFileThreshold parseCompoundFormat(String noCFSRatio) {
