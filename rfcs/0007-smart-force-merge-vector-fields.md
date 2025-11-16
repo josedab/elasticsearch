@@ -751,4 +751,180 @@ Disk I/O: 50GB read + 50GB write = 100GB
 
 ---
 
-**Status**: Critical for vector search adoption, ready for implementation
+**Status**: Implementation in progress (Phase 1)
+
+## Implementation Notes
+
+### Phase 1: Initial Implementation (Completed)
+
+**Date**: 2024-11-16
+
+The initial implementation of the smart force merge API has been completed with the following components:
+
+#### Core Components Implemented
+
+1. **VectorFieldAnalyzer** (`org.elasticsearch.index.mapper.vectors.VectorFieldAnalyzer`)
+   - Detects and analyzes vector fields in index mappings
+   - Estimates HNSW rebuild time based on vector count and dimensionality
+   - Calculates memory requirements for vector graph construction
+   - Provides formatted output for time and memory estimates
+
+2. **SmartForceMergeRequest** (`org.elasticsearch.action.admin.indices.smartforcemerge.SmartForceMergeRequest`)
+   - Extends BroadcastRequest for distributed operation
+   - Parameters:
+     - `maxNumSegments`: Target segment count
+     - `vectorStrategy`: Strategy for handling vectors (SKIP, REBUILD, INCREMENTAL)
+     - `excludeFields`: Explicit field exclusion
+     - `maxMergeTime`: Time budget for merge operation
+     - `maxMemory`: Memory budget for merge operation
+     - `allowPartial`: Allow partial completion within time budget
+   - Validation for invalid parameter combinations
+
+3. **VectorStrategy Enum**
+   - SKIP: Preserve vector graphs, merge only text fields (default)
+   - REBUILD: Full rebuild of HNSW graphs (expensive)
+   - INCREMENTAL: Future optimization (not yet implemented)
+
+4. **TransportSmartForceMergeAction**
+   - Broadcast action coordinator
+   - Aggregates results from all shards
+   - Tracks merge statistics:
+     - Segments before/after
+     - Time elapsed vs budget
+     - Fields merged/skipped
+     - Vector graphs preserved
+     - Storage saved
+
+5. **SmartForceMergeResponse**
+   - Detailed merge result information
+   - Status: completed or partial
+   - Warnings for skipped vector fields
+   - Performance recommendations
+
+6. **REST API** (`/_smart_forcemerge`)
+   - Endpoint: `POST /{index}/_smart_forcemerge`
+   - Query parameters:
+     - `max_num_segments`
+     - `vector_strategy`
+     - `exclude_fields`
+     - `max_merge_time`
+     - `max_memory`
+     - `allow_partial`
+     - `wait_for_completion`
+   - Async task support
+
+7. **Unit Tests**
+   - SmartForceMergeRequestTests
+   - Validates request construction, defaults, and validation logic
+
+#### Files Created
+
+- `server/src/main/java/org/elasticsearch/index/mapper/vectors/VectorFieldAnalyzer.java`
+- `server/src/main/java/org/elasticsearch/action/admin/indices/smartforcemerge/VectorStrategy.java`
+- `server/src/main/java/org/elasticsearch/action/admin/indices/smartforcemerge/SmartForceMergeRequest.java`
+- `server/src/main/java/org/elasticsearch/action/admin/indices/smartforcemerge/SmartForceMergeResponse.java`
+- `server/src/main/java/org/elasticsearch/action/admin/indices/smartforcemerge/SmartForceMergeAction.java`
+- `server/src/main/java/org/elasticsearch/action/admin/indices/smartforcemerge/TransportSmartForceMergeAction.java`
+- `server/src/main/java/org/elasticsearch/rest/action/admin/indices/RestSmartForceMergeAction.java`
+- `server/src/test/java/org/elasticsearch/action/admin/indices/smartforcemerge/SmartForceMergeRequestTests.java`
+
+#### Files Modified
+
+- `server/src/main/java/org/elasticsearch/action/ActionModule.java`
+  - Added imports for SmartForceMergeAction and TransportSmartForceMergeAction
+  - Registered SmartForceMergeAction with transport action
+  - Registered RestSmartForceMergeAction REST handler
+
+#### Current Limitations
+
+1. **VectorPreservingCodecReader Not Implemented**
+   - The field-selective merge logic is stubbed in TransportSmartForceMergeAction
+   - Currently delegates to regular force merge
+   - Full implementation requires Lucene codec-level changes
+
+2. **TimeBoundedForceMerge Not Implemented**
+   - Time budget tracking is done at the action level
+   - Does not interrupt ongoing segment merges
+   - Full implementation requires integration with IndexWriter merge policy
+
+3. **Vector Field Detection**
+   - VectorFieldAnalyzer is implemented but not yet integrated into the merge flow
+   - Automatic detection of vector fields during smart force merge is pending
+
+4. **Estimation API Not Implemented**
+   - `POST /{index}/_forcemerge/estimate` endpoint not yet created
+   - Would use VectorFieldAnalyzer to provide cost estimates
+
+### Next Steps (Phase 2)
+
+1. **Integrate VectorFieldAnalyzer** into TransportSmartForceMergeAction
+   - Detect vector fields automatically
+   - Add warnings when vector_strategy is not set
+   - Populate fieldsSkipped based on detected vector fields
+
+2. **Implement Field-Selective Merging**
+   - Create VectorPreservingCodecReader
+   - Implement merge policy that preserves specified fields
+   - Requires Lucene FilterCodecReader subclass
+
+3. **Implement Time-Bounded Merging**
+   - Create TimeBoundedForceMerge wrapper
+   - Integrate with merge policy selection
+   - Add progress callbacks
+
+4. **Add Estimation API**
+   - Create RestForceMergeEstimateAction
+   - Use VectorFieldAnalyzer for cost estimation
+   - Return estimated time and memory requirements
+
+5. **Integration Tests**
+   - Test with real vector indices
+   - Verify field-selective merging
+   - Test time budget enforcement
+
+6. **ILM Integration**
+   - Update ForceMergeAction in ILM
+   - Add smart_forcemerge option
+   - Default to vector_strategy=skip for vector indices
+
+### Example Usage
+
+```bash
+# Basic usage: skip vector fields
+POST /my-index/_smart_forcemerge
+{
+  "max_num_segments": 1,
+  "vector_strategy": "skip"
+}
+
+# With time budget
+POST /my-index/_smart_forcemerge
+{
+  "max_num_segments": 1,
+  "vector_strategy": "skip",
+  "max_merge_time": "1h",
+  "allow_partial": true
+}
+
+# Explicit field exclusion
+POST /my-index/_smart_forcemerge
+{
+  "max_num_segments": 1,
+  "exclude_fields": ["embedding", "image_vector"]
+}
+```
+
+### Testing
+
+The implementation can be tested with:
+
+```bash
+# Build Elasticsearch
+./gradlew assemble
+
+# Run unit tests
+./gradlew :server:test --tests "org.elasticsearch.action.admin.indices.smartforcemerge.*"
+
+# Start Elasticsearch and test REST API
+POST /test-index/_smart_forcemerge?max_num_segments=1&vector_strategy=skip
+```
