@@ -101,6 +101,18 @@ public class InternalAvg extends InternalNumericMetricsAggregation.SingleValue i
     }
 
     @Override
+    public boolean supportsStreamingReduction() {
+        return true; // Avg is commutative and associative (sum and count)
+    }
+
+    @Override
+    public org.elasticsearch.search.aggregations.StreamingAggregatorReducer createStreamingReducer(
+        org.elasticsearch.search.aggregations.AggregationReduceContext context
+    ) {
+        return new StreamingAvgReducer(getName(), format, getMetadata());
+    }
+
+    @Override
     public InternalAggregation finalizeSampling(SamplingContext samplingContext) {
         return this;
     }

@@ -75,6 +75,18 @@ public class Sum extends InternalNumericMetricsAggregation.SingleValue {
     }
 
     @Override
+    public boolean supportsStreamingReduction() {
+        return true; // Sum is commutative and associative
+    }
+
+    @Override
+    public org.elasticsearch.search.aggregations.StreamingAggregatorReducer createStreamingReducer(
+        org.elasticsearch.search.aggregations.AggregationReduceContext context
+    ) {
+        return new StreamingSumReducer(name, format, getMetadata());
+    }
+
+    @Override
     public InternalAggregation finalizeSampling(SamplingContext samplingContext) {
         return new Sum(name, samplingContext.scaleUp(sum), format, getMetadata());
     }
